@@ -75,7 +75,8 @@
 				showClaudeAlert(localize('common.error'), localize('edit.editor_not_found'));
 				return;
 			}
-			pendingEditData = {};
+			// Which send is ours: the edit goes out in this conversation, as a sibling of the edited message.
+			pendingEditData = { conversationId, parentId: existingMessage.parent_message_uuid, uuid: existingMessage.uuid };
 			nativeEdit.click();
 			setTimeout(() => autoSubmitEditWithText(editMessage.text), 100);
 		} catch (error) {
@@ -105,9 +106,11 @@
 
 	// The native edit UI is no longer a <form> with a submit button: it swaps the
 	// message body for a bare textarea and the message toolbar for [Cancel, Save].
-	function findNativeEditControls() {
-		// Not by aria-label ("Edit message"): claude.ai localizes it. The row only holds a textarea while editing.
-		const textarea = document.querySelector('[data-cds="UserMessage"] textarea');
+	function findNativeEditControls(uuid) {
+		// Not by aria-label ("Edit message"): claude.ai localizes it. The row only holds a textarea while
+		// editing. The edited message's own row first, so another message being edited isn't the one used.
+		const ownRow = uuid && document.querySelector(`[data-turn-key="${CSS.escape(uuid)}"]`);
+		const textarea = ownRow?.querySelector('textarea') ?? document.querySelector('[data-cds="UserMessage"] textarea');
 		const row = textarea?.closest('[data-cds="UserMessage"]');
 		if (!row) return null;
 
@@ -119,6 +122,9 @@
 		return { textarea, saveButton: buttons[buttons.length - 1] };
 	}
 
+	// How long after Save the edit waits for its send_message.
+	const PENDING_EDIT_TIMEOUT_MS = 10_000;
+
 	// Give up after ~5s rather than retrying forever: a stuck pendingEditData would
 	// hijack the next unrelated send.
 	const AUTO_SUBMIT_MAX_ATTEMPTS = 100;
@@ -126,7 +132,7 @@
 	function autoSubmitEditWithText(newText, attempt = 0) {
 		if (!pendingEditData) return;
 
-		const controls = findNativeEditControls();
+		const controls = findNativeEditControls(pendingEditData.uuid);
 		if (!controls) {
 			if (attempt >= AUTO_SUBMIT_MAX_ATTEMPTS) {
 				log.error('Advanced edit: never found the native edit textarea, aborting');
@@ -147,6 +153,15 @@
 
 		setTimeout(() => {
 			saveButton.click();
+			// If Save sent nothing (unchanged text, an error), don't leave the edit armed: the next send,
+			// in whatever chat, would be rewritten with it.
+			const armed = pendingEditData;
+			setTimeout(() => {
+				if (pendingEditData !== armed) return;
+				log.warn('Advanced edit: no send followed Save, dropping the edit');
+				pendingEditData = null;
+				cleanupEditState();
+			}, PENDING_EDIT_TIMEOUT_MS);
 		}, 100);
 	}
 	//#endregion
@@ -377,7 +392,9 @@
 		element.remove();
 		fileElementMap.delete(element);
 
-		editMessage.removeFile(file);
+		// This exact file: removeFile matches by uuid or name, and text attachments have no uuid, so it
+		// would take every attachment of the same name with it.
+		editMessage._files = editMessage._files.filter(f => f !== file);
 	}
 
 	function buildAttachmentItem(attachment) {
@@ -681,8 +698,12 @@
 	//#region Send rewriting
 	// claude.ai's own edit (submitted by autoSubmitEditWithText) goes out as a PerformAction
 	// send_message, which the interceptor host hands to this patch before it leaves.
-	QolBardHost.onSend(function advancedEdit(send) {
+	QolBardHost.onSend(function advancedEdit(send, ctx) {
 		if (!pendingEditData || !editMessage) return false;
+		// Only the edit's own send: same conversation, and a sibling of the edited message ("" is the root).
+		const root = (id) => (!id || id === ROOT_MESSAGE_UUID ? '' : id);
+		if (ctx?.conversationId && pendingEditData.conversationId && ctx.conversationId !== pendingEditData.conversationId) return false;
+		if (send.parent_message_id !== undefined && root(send.parent_message_id) !== root(pendingEditData.parentId)) return false;
 		pendingEditData = null;
 		try {
 			applyEdit(send);

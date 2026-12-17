@@ -54,15 +54,18 @@
 		}
 
 		try {
-			const storedFlags = await settingsRegistry.get(SETTINGS_KEYS.BANNER_WATCHER.STORED_FLAGS);
+			let storedFlags = await settingsRegistry.get(SETTINGS_KEYS.BANNER_WATCHER.STORED_FLAGS);
 
+			// A good response is the whole truth: flags it no longer lists have been lifted. The stored copy
+			// only stands in when the fetch fails.
 			const orgId = getOrgId();
 			const response = await fetch('/api/organizations');
 			if (response.ok) {
 				const orgs = await response.json();
 				const org = orgs.find(o => o.uuid === orgId);
-				if (org && org.active_flags) {
-					for (const flag of org.active_flags) {
+				if (org) {
+					storedFlags = {};
+					for (const flag of org.active_flags ?? []) {
 						storedFlags[flag.type] = { type: flag.type, expires_at: flag.expires_at || null };
 					}
 				}
