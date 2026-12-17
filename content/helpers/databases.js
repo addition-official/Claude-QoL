@@ -133,18 +133,18 @@
 		const phantomDB = new Dexie(`ClaudePhantomMessagesDB_${orgId}`);
 		phantomDB.version(1).stores({ phantomMessages: 'conversationId' }); // { conversationId, encryptedData }
 
-		const keySkill = await _fetchKeySkill(orgId);
-		if (keySkill === undefined) return null; // couldn't ask
-		let rawKey;
-		if (keySkill) {
-			log('Found encryption key skill:', keySkill.id);
-			rawKey = Uint8Array.from(atob(keySkill.description.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-		} else {
+		const rawKey = await _withKeyLock(orgId, async () => {
+			const keySkill = await _fetchKeySkill(orgId);
+			if (keySkill === undefined) return null; // couldn't ask
+			if (keySkill) {
+				log('Found encryption key skill:', keySkill.id);
+				return Uint8Array.from(atob(keySkill.description.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+			}
 			// No skill: start over with a new key. Rows with another key are left alone (see readRow).
 			log('No encryption key skill found, creating one...');
-			rawKey = await _createKeySkill(orgId);
-			if (!rawKey) return null;
-		}
+			return _createKeySkill(orgId);
+		});
+		if (!rawKey) return null;
 		const keyHash = await _computeKeyHash(rawKey);
 		log('Key hash:', keyHash);
 		const key = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
@@ -152,6 +152,14 @@
 		await _claimLegacyPhantoms(org); // before the first read, so a fork's phantoms are there
 		writePhantomIdsMirror(org);
 		return org;
+	}
+
+	// Looking for the key skill and creating it happen one tab at a time (a Web Lock, shared by every
+	// claude.ai tab): two tabs loading together would otherwise both find none and each create a skill
+	// with its own key, and rows written with the key that loses are unreadable later.
+	function _withKeyLock(orgId, fn) {
+		if (!navigator.locks?.request) return fn();
+		return navigator.locks.request(`claude-qol-key-skill:${orgId}`, fn);
 	}
 
 	// The org's key skill, null if it has none, undefined if the skills couldn't be listed. Null only when
@@ -180,13 +188,13 @@
 			.replace(/=+$/, '')
 			.replace(/\+/g, '-')
 			.replace(/\//g, '_');
-		for (let attempt = 0; attempt < 10; attempt++) {
+		// Created once, then disabled with retries of its own: retrying the pair would create another
+		// (enabled) skill for every failed disable.
+		let skill = null;
+		for (let attempt = 0; attempt < 10 && !skill; attempt++) {
 			try {
-				const skill = await createSkill(orgId, ENCRYPTION_SKILL_NAME, base64Key);
+				skill = await createSkill(orgId, ENCRYPTION_SKILL_NAME, base64Key);
 				log('Created encryption key skill:', skill.id);
-				await disableSkill(orgId, skill.id);
-				log('Disabled encryption key skill');
-				return rawKey;
 			} catch (e) {
 				if (attempt < 9) {
 					log.warn(`Failed to create key skill (attempt ${attempt + 1}/10), retrying...`);
@@ -197,6 +205,21 @@
 				return null;
 			}
 		}
+		for (let attempt = 0; attempt < 10; attempt++) {
+			try {
+				await disableSkill(orgId, skill.id);
+				log('Disabled encryption key skill');
+				break;
+			} catch (e) {
+				if (attempt < 9) {
+					await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+					continue;
+				}
+				// The key is saved either way; an enabled key skill is only clutter in the skills list.
+				log.warn('Could not disable the new key skill:', e.message);
+			}
+		}
+		return rawKey;
 	}
 
 	async function _computeKeyHash(rawKey) {

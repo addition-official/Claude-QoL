@@ -206,14 +206,21 @@
 		const loading = createLoadingModal(localize('nav.loading_conversation'));
 		loading.show();
 
-		let conversation;
-		try {
-			conversation = await getConversation();
-		} catch (error) {
+		// The loading modal can't be dismissed, so every failure has to replace it with something that can.
+		const showLoadError = (error) => {
 			log.error('Failed to fetch conversation:', error);
 			loading.setTitle(localize('common.error'));
 			loading.setContent(localize('nav.load_conversation_failed'));
 			loading.addConfirm(localize('shared.ok'));
+		};
+
+		let conversation;
+		try {
+			conversation = await getConversation();
+			// The fetch itself (getConversation only builds the object): done here, where a failure is caught.
+			await conversation.getData();
+		} catch (error) {
+			showLoadError(error);
 			return;
 		}
 
@@ -273,7 +280,12 @@
 		};
 
 		// Initial render
-		await renderTree();
+		try {
+			await renderTree();
+		} catch (error) {
+			showLoadError(error);
+			return;
+		}
 
 		// Close loading modal
 		loading.destroy();

@@ -335,6 +335,15 @@ class ClaudeConversation {
 		const creating = !this.created;
 		const createParams = this._pendingCreateParams;
 		const settingsToRestore = creating ? await this._patchAccountSettingsIfNeeded() : null;
+		// The account-wide settings are put back as soon as our message is in the conversation (the turn
+		// has started with them), not after the whole reply, which can take many minutes: meanwhile they'd
+		// apply to the user's other chats, and stay changed for good if the page went away. Once only.
+		let restoring = null;
+		const restoreSettings = () => {
+			if (!settingsToRestore) return Promise.resolve();
+			restoring ??= updateAccountSettings(settingsToRestore).catch(e => apiLog.error('Could not restore account settings:', e));
+			return restoring;
+		};
 
 		try {
 			const messageId = this.generateUuid();
@@ -368,20 +377,18 @@ class ClaudeConversation {
 			}
 
 			if (tool) {
-				const input = await this._awaitToolCall(messageId, assistantId, tool.name);
+				const input = await this._awaitToolCall(messageId, assistantId, tool.name, restoreSettings);
 				if (creating) await this._nameNew(createParams);
 				return input;
 			}
 
-			const { data, reply } = await this._awaitTreeReply(messageId, assistantId);
+			const { data, reply } = await this._awaitTreeReply(messageId, assistantId, restoreSettings);
 			this.conversationData = data;
 			this._syncAccountFeatureSettings();
 			if (creating) await this._nameNew(createParams, data.name);
 			return ClaudeMessage.fromHistoryJSON(this, reply);
 		} finally {
-			if (settingsToRestore) {
-				await updateAccountSettings(settingsToRestore);
-			}
+			await restoreSettings();
 		}
 	}
 
@@ -392,7 +399,8 @@ class ClaudeConversation {
 	// means rejected. Polled with a plain fetch, not getData() (no conversation-cache write per poll;
 	// a brand-new conversation can 404 for a moment), backing off so a long turn doesn't re-download
 	// the tree every second.
-	async _awaitTreeReply(messageId, assistantId) {
+	// onAccepted() is called once our message shows up in the tree.
+	async _awaitTreeReply(messageId, assistantId, onAccepted = null) {
 		const treeUrl = this._treeUrl();
 		const started = Date.now();
 		let accepted = false;
@@ -403,7 +411,10 @@ class ClaudeConversation {
 			const tree = await fetch(treeUrl);
 			if (!tree.ok) continue;
 			const data = await tree.json();
-			accepted ||= data.chat_messages?.some(m => m.uuid === messageId) ?? false;
+			if (!accepted && data.chat_messages?.some(m => m.uuid === messageId)) {
+				accepted = true;
+				onAccepted?.();
+			}
 			const reply = data.chat_messages?.find(m => m.uuid === assistantId);
 			if (reply?.stop_reason) return { data, reply };
 		}
@@ -417,14 +428,17 @@ class ClaudeConversation {
 	// why tool sends go to throwaway conversations (structuredCall); deleting one needs no stop.
 	// Returns the parsed arguments; throws when the turn ended without calling the tool. The same
 	// limits as the tree wait: a minute to be accepted, then 20. See docs/bard-rework.md, "Client tools".
-	async _awaitToolCall(messageId, assistantId, toolName) {
+	async _awaitToolCall(messageId, assistantId, toolName, onAccepted = null) {
 		const started = Date.now();
 		let accepted = false;
 		let replied = false;
 		const turnOver = new Set(['STATUS_IDLE', 'STATUS_COMPLETED', 'STATUS_ERROR']);
 		const outcome = await this._watchTimeline((update) => {
 			for (const m of update.messages ?? []) {
-				if (m.id === messageId) accepted = true;
+				if (m.id === messageId && !accepted) {
+					accepted = true;
+					onAccepted?.();
+				}
 				if (m.id === assistantId) replied = true;
 			}
 			const call = update.elicitations?.find(e => e.request?.status === 'STATUS_PENDING' && e.request.reportedAction?.toolName === toolName);
