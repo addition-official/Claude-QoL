@@ -504,7 +504,7 @@
 	{{MESSAGES}}
 	<button id="theme-toggle"></button>
 	<script id="conversation-tree" type="application/json">{{TREE_JSON}}</script>
-	<script id="conversation-raw" type="text/plain">{{RAW_TXT}}</script>
+	<script id="conversation-raw" type="text/plain" data-encoding="entities">{{RAW_TXT}}</script>
 	<script>{{SCRIPT}}</script>
 	</body>
 	</html>`.replace(/^\t{1}/gm, '').trim();
@@ -616,8 +616,51 @@
 		return _escEl.innerHTML.replace(/"/g, '&quot;');
 	}
 
+	// JSON in a <script>: every < as \u003c (valid JSON, decoded by JSON.parse), so no </script> or
+	// <!-- can end or swallow the block.
 	function safeEmbed(str) {
-		return str.replace(/<\//g, '<\\/');
+		return str.replace(/</g, '\\u003c');
+	}
+
+	// Plain text in the <script type="text/plain" data-encoding="entities"> block: & and < as
+	// entities. Reversible (readEmbeddedRawText), and with no < left the block can't be ended early or
+	// swallow the rest of the page with <!-- ... <script.
+	function embedRawText(str) {
+		return str.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+	}
+
+	// The re-import text of an HTML export (also inside zip exports), or null. Older exports escaped
+	// only </ (as <\/), with no data-encoding attribute.
+	function readEmbeddedRawText(html) {
+		const match = html.match(/<script id="conversation-raw"([^>]*)>([\s\S]*?)<\/script>/);
+		if (!match) return null;
+		if (/data-encoding="entities"/.test(match[1])) {
+			return match[2].replace(/&(lt|amp);/g, (_, entity) => (entity === 'lt' ? '<' : '&'));
+		}
+		return match[2].replace(/<\\\//g, '</');
+	}
+
+	// Message markdown for the HTML export. Raw HTML in the text is shown as text, as claude.ai does,
+	// and the rendered result is cleaned up: no scripts, event handlers or javascript: links can run
+	// when the export is opened. Parsing each message on its own also closes whatever it leaves open
+	// (a stray <style>, <!--, <textarea>), so it can't spill into the messages after it.
+	const UNSAFE_ELEMENTS = 'script, style, iframe, frame, frameset, object, embed, link, meta, base, form, noscript, template';
+	const URL_ATTRIBUTES = ['href', 'src', 'xlink:href', 'action', 'formaction', 'srcset', 'poster'];
+	function renderMarkdownSafely(text) {
+		const doc = new DOMParser().parseFromString(`<body>${marked.parse(text)}</body>`, 'text/html');
+		doc.body.querySelectorAll(UNSAFE_ELEMENTS).forEach(el => el.remove());
+		for (const el of doc.body.querySelectorAll('*')) {
+			for (const attr of [...el.attributes]) {
+				const name = attr.name.toLowerCase();
+				// Browsers ignore control characters and spaces in a URL's scheme ("java\tscript:").
+				const value = [...attr.value].filter(c => c.charCodeAt(0) > 0x20).join('').toLowerCase();
+				const unsafeUrl = URL_ATTRIBUTES.includes(name)
+					&& /^(javascript|vbscript|data):/.test(value)
+					&& !(name === 'src' && el.tagName === 'IMG' && /^data:image\/(png|jpe?g|gif|webp);/.test(value));
+				if (name.startsWith('on') || unsafeUrl) el.removeAttribute(attr.name);
+			}
+		}
+		return doc.body.innerHTML;
 	}
 
 	// Renders one tool call as a collapsible block, mirroring the thinking-block idiom. Images are
@@ -681,6 +724,9 @@
 			breaks: true,
 			gfm: true,
 			renderer: {
+				html({ text }) {
+					return esc(text);
+				},
 				code({ text, lang }) {
 					let highlighted;
 					if (lang && hljs.getLanguage(lang)) {
@@ -759,7 +805,7 @@
 					}
 					contentHtml += `<details class="thinking-block"><summary>${esc(summaryText)}</summary><pre class="thinking-content">${esc(content.thinking || '')}</pre></details>`;
 				} else if (content.type === 'text') {
-					contentHtml += `<div class="text-content">${marked.parse(content.text || '')}</div>`;
+					contentHtml += `<div class="text-content">${renderMarkdownSafely(content.text || '')}</div>`;
 				} else if (content.type === 'tool_use') {
 					const result = toolResultsById.get(content.id);
 					contentHtml += renderToolBlockHtml(content, result);
@@ -852,7 +898,7 @@
 			DEFAULT_LEAF: defaultLeaf,
 			MESSAGES: messagesHtml,
 			TREE_JSON: safeEmbed(JSON.stringify(treeJson)),
-			RAW_TXT: safeEmbed(rawTxt),
+			RAW_TXT: embedRawText(rawTxt),
 		};
 		const templateResult = template.replace(
 			/\{\{(TITLE|DEFAULT_LEAF|MESSAGES|TREE_JSON|RAW_TXT)\}\}/g,
@@ -1182,10 +1228,8 @@
 		const txtFile = zip.file('conversation.txt');
 		let txtContent;
 		if (htmlFile) {
-			const html = await htmlFile.async('string');
-			const match = html.match(/<script id="conversation-raw"[^>]*>([\s\S]*?)<\/script>/);
-			if (!match) throw new Error(localize('export.err_zip_missing_raw'));
-			txtContent = match[1].replace(/<\\\//g, '</');
+			txtContent = readEmbeddedRawText(await htmlFile.async('string'));
+			if (txtContent === null) throw new Error(localize('export.err_zip_missing_raw'));
 		} else if (txtFile) {
 			txtContent = await txtFile.async('string');
 		} else {
@@ -1505,7 +1549,7 @@
 					if (file.text) {
 						attachmentsToAdd.push({
 							extracted_content: file.text,
-							file_name: file.name || 'unknown',
+							file_name: file.filename || file.name || 'unknown',
 							file_size: file.bytes || file.text.length,
 							file_type: file.type || 'text/plain'
 						});
@@ -1646,10 +1690,12 @@
 			if (file.name.endsWith('.zip')) {
 				// Zip import - includes files
 				parsedData = await parseZipImport(file, loadingModal, includeFiles);
-			} else if (file.name.endsWith('.txt')) {
-				// TXT import - wrap in virtual zip for unified handling
+			} else if (file.name.endsWith('.txt') || file.name.endsWith('.html')) {
+				// TXT import (or an HTML export's embedded text) - wrap in virtual zip for unified handling
+				const text = file.name.endsWith('.html') ? readEmbeddedRawText(fileContent) : fileContent;
+				if (text === null) throw new Error(localize('export.err_html_missing_raw'));
 				const zip = new JSZip();
-				await addToZip(zip, 'conversation.txt', fileContent);
+				await addToZip(zip, 'conversation.txt', text);
 				parsedData = await parseZipImport(zip, loadingModal, false); // No files in TXT
 			} else if (file.name.endsWith('.json')) {
 				const jsonData = JSON.parse(fileContent);
@@ -1777,7 +1823,11 @@
 				const fileContent = await file.text();
 				parsedData = parseLibrechatJson(fileContent);
 			} else {
-				const fileContent = await file.text();
+				let fileContent = await file.text();
+				if (file.name.endsWith('.html')) {
+					fileContent = readEmbeddedRawText(fileContent);
+					if (fileContent === null) throw new Error(localize('export.err_html_missing_raw'));
+				}
 				parsedData = parseAndValidateText(fileContent);
 			}
 		} catch (error) {

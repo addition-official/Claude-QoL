@@ -122,6 +122,7 @@ Object.assign((globalThis.CLAUDE_EXT_I18N ??= {})['en'] ??= {}, {
 	"export.err_must_start_with": "Conversation must start with a {role} message",
 	"export.reading_zip": "Reading zip file...",
 	"export.err_zip_missing_raw": "Invalid zip: conversation.html missing raw data",
+	"export.err_html_missing_raw": "This HTML file isn't a Claude QoL export: it has no conversation data to import.",
 	"export.err_zip_missing_conversation": "Invalid zip: missing conversation.html or conversation.txt",
 	"export.extracting_file": "Extracting file {current}/{total}: {name}",
 	"export.uploading_file": "Uploading file {current}/{total}: {name}",
