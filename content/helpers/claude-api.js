@@ -794,6 +794,22 @@ class ClaudeConversation {
 					prevMsg.sender === expectedAckSender &&
 					prevText === 'Acknowledged.';
 
+				// The piece's attachments go back on the message it was split from (the one before the
+				// filler ack), or they'd be lost with it: forks build their chatlog from these.
+				// Moved, not copied: the same message objects can be cleaned up more than once. With no
+				// message to go back on (a fork's split fell between the pieces), the piece stays as it is.
+				const owner = cleaned[hasPrevAck ? i - 2 : i - 1];
+				if (!owner) {
+					i++;
+					continue;
+				}
+				if (msg.files?.length) {
+					for (const file of msg.files) {
+						if (!owner.files.includes(file)) owner.attachFile(file);
+					}
+					msg.clearFiles();
+				}
+
 				if (hasPrevAck) {
 					cleaned.splice(i - 1, 2);
 					i--;

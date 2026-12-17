@@ -326,16 +326,21 @@ If this is a writing or creative discussion, include sections for characters, pl
 			let forkAttachments = [];
 			let phantomsToCarryOver = [];
 
-			// Apply summary if needed
+			// Apply summary if needed. A split at 0 leaves nothing to summarize: that's the verbatim path
+			// below (the summary branch would build no chatlog and drop the earlier phantoms).
+			let splitIndex = 0;
 			if (pendingFork.rawTextPercentage < 100) {
-				loadingModal.setContent(createLoadingContent(localize('fork.generating_summary')));
-
-				// Normalize FIRST - break up oversized messages
+				// Normalize FIRST - break up oversized messages. buildChatlog and cleanupMessages put the
+				// pieces back together.
 				messages = normalizeOversizedMessages(messages);
 				log('Messages after normalization:', messages.length);
 
 				// NOW token-based splitting works at the right granularity
-				const splitIndex = calculateSplitIndex(messages, pendingFork.rawTextPercentage);
+				splitIndex = calculateSplitIndex(messages, pendingFork.rawTextPercentage);
+			}
+
+			if (splitIndex > 0) {
+				loadingModal.setContent(createLoadingContent(localize('fork.generating_summary')));
 
 				const toSummarize = messages.slice(0, splitIndex);
 				let toKeep = messages.slice(splitIndex);
@@ -370,6 +375,15 @@ If this is a writing or creative discussion, include sections for characters, pl
 						text: text,
 						filename: `summary_chunk_${i + 1}.txt`
 					}));
+
+					// Text attachments of the summarized part ride on the first summary message (only with
+					// "forward files from summarized messages"), and the summarizer was told they'd be
+					// forwarded: send them along, as createFork only re-uploads real files.
+					for (const att of summaryMsgs.flatMap(m => m.files)) {
+						if (att instanceof ClaudeAttachment && !isChatlogAttachment(att)) {
+							forkAttachments.push({ text: att.extracted_content ?? '', filename: att.file_name });
+						}
+					}
 
 					// Fix parent chains based on whether we have phantoms to carry over
 					if (phantomsToCarryOver.length > 0) {
@@ -415,12 +429,7 @@ If this is a writing or creative discussion, include sections for characters, pl
 			if (!pendingFork.includeAttachments) {
 				for (const msg of messages) {
 					// Keep chatlog-related attachments
-					const chatlogFiles = msg.files.filter(f =>
-						f instanceof ClaudeAttachment &&
-						(f.file_name === 'chatlog.txt' ||
-							f.file_name?.startsWith('chatlog_part') ||
-							f.file_name?.startsWith('summary_chunk_'))
-					);
+					const chatlogFiles = msg.files.filter(isChatlogAttachment);
 					msg.clearFiles();
 					for (const f of chatlogFiles) {
 						msg.attachFile(f);
@@ -490,11 +499,22 @@ If this is a writing or creative discussion, include sections for characters, pl
 		};
 	}
 
+	// A fork's own history: the chatlog and summaries on a forked chat's first message. Kept when files
+	// aren't forwarded, or forking a fork would drop everything before it.
+	function isChatlogAttachment(f) {
+		return f instanceof ClaudeAttachment &&
+			(f.file_name === 'chatlog.txt' ||
+				f.file_name?.startsWith('chatlog_part') ||
+				f.file_name?.startsWith('summary_chunk_'));
+	}
+
 	function filterMessagesForChatlog(messages, includeFiles, includeToolCalls) {
 		// Use ClaudeMessage methods in-place
 		for (const msg of messages) {
 			if (!includeFiles) {
+				const chatlogFiles = msg.files.filter(isChatlogAttachment);
 				msg.clearFiles();
+				for (const f of chatlogFiles) msg.attachFile(f);
 			}
 			if (!includeToolCalls) {
 				msg.removeToolCalls();
@@ -511,14 +531,19 @@ If this is a writing or creative discussion, include sections for characters, pl
 	//#endregion
 
 	//#region Fork creation
+	// The same file once, newest kept. Identity is the file id: two different uploads that share a name
+	// (pasted screenshots are all "image.png") are different files. A code execution file is identified
+	// by its path, so an edited output collapses to its latest version.
 	function deduplicateByFilename(items) {
 		const seen = new Map();
 		// Iterate in reverse so newer items (later in array) win
 		for (let i = items.length - 1; i >= 0; i--) {
 			const item = items[i];
-			const name = item.file_name || item.name;
-			if (name && !seen.has(name)) {
-				seen.set(name, item);
+			const key = item instanceof ClaudeCodeExecutionFile
+				? (item.path || item.file_name || item.name)
+				: (item.file_uuid || item.file_name || item.name);
+			if (key && !seen.has(key)) {
+				seen.set(key, item);
 			}
 		}
 		return Array.from(seen.values()).reverse();
