@@ -56,7 +56,13 @@
 		}
 
 		async function updateButtonAppearance() {
-			const [active, presets] = await Promise.all([target.getActive(), getStoredPresets()]);
+			let active, presets;
+			try {
+				[active, presets] = await Promise.all([target.getActive(), getStoredPresets()]);
+			} catch (error) {
+				log.error('Could not read the active value, button left as it was:', error);
+				return;
+			}
 			const activeId = getCurrentPresetId(active, presets);
 			let label = localize('prefs.none');
 			if (activeId === 'unsaved') {
@@ -229,7 +235,8 @@
 				const savingModal = createLoadingModal(strings.applying);
 				savingModal.show();
 				try {
-					await savePreset(presetId, name, content);
+					// Kept, so a retry after a failed apply updates this preset instead of adding another.
+					presetId = await savePreset(presetId, name, content);
 					if (!await apply(content)) {
 						showClaudeAlert(localize('common.error'), strings.updateFailed);
 						return false;
@@ -302,15 +309,13 @@
 	function initPreferences() {
 		const channel = new BroadcastChannel('pref-switcher-updates');
 
+		// Throws when they can't be read: "" would claim there are none, and skip the unsaved-changes
+		// warning. The list modal shows its load error; the button keeps its last state.
 		async function getCurrentPreferences() {
-			try {
-				const response = await fetch('https://claude.ai/api/account_profile', { method: 'GET' });
-				const data = await response.json();
-				return data.conversation_preferences || '';
-			} catch (error) {
-				log.error('Failed to fetch preferences:', error);
-				return '';
-			}
+			const response = await fetch('https://claude.ai/api/account_profile', { method: 'GET' });
+			if (!response.ok) throw new Error(`Failed to fetch preferences: ${response.status}`);
+			const data = await response.json();
+			return data.conversation_preferences || '';
 		}
 
 		async function setPreferences(preferencesText) {

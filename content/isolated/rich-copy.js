@@ -76,9 +76,12 @@
 
 		if (result.type === 'rich-copy-done') {
 			if (!richBtn) return; // a menu item: the menu is already gone
-			const original = richBtn.innerHTML;
+			// The label from before the first click: a second click within 1.5 s would otherwise save the
+			// checkmark as the "original" and put it back for good.
+			richBtn.dataset.qolLabel ??= richBtn.innerHTML;
 			richBtn.innerHTML = CHECK_SVG;
-			setTimeout(() => { richBtn.innerHTML = original; }, 1500);
+			clearTimeout(richBtn._qolRestore);
+			richBtn._qolRestore = setTimeout(() => { richBtn.innerHTML = richBtn.dataset.qolLabel; }, 1500);
 		} else {
 			showClaudeAlert(localize('common.error'), localize('richcopy.copy_failed', { error: result.error || localize('richcopy.unknown_error') }));
 		}

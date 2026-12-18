@@ -588,60 +588,70 @@ If this is a writing or creative discussion, include sections for characters, pl
 
 		await storePhantomMessagesAndWait(conversation.conversationId, ClaudeConversation.cleanupMessages(messages, conversation));
 
-		// Build the message to send
-		const forkMessage = new ClaudeMessage(conversation);
-		forkMessage.text = "This conversation is forked from the attached chatlog.txt. Simply say 'Acknowledged' and wait for user input.";
-		forkMessage.sender = 'human';
-		if (model) forkMessage.model = model;
+		// The phantoms go in first, so the new chat shows its history as soon as it opens. If the chat is
+		// never created (upload given up, send refused), they'd stay behind as an orphaned copy of the
+		// source chat: removed then.
+		let failedFiles = [];
+		try {
+			// Build the message to send
+			const forkMessage = new ClaudeMessage(conversation);
+			forkMessage.text = "This conversation is forked from the attached chatlog.txt. Simply say 'Acknowledged' and wait for user input.";
+			forkMessage.sender = 'human';
+			if (model) forkMessage.model = model;
 
-		// Add chatlog/summary attachments (conversation metadata - force inline)
-		for (const att of forkAttachments) {
-			await forkMessage.addFile(att.text, att.filename, true);
-		}
+			// Add chatlog/summary attachments (conversation metadata - force inline)
+			for (const att of forkAttachments) {
+				await forkMessage.addFile(att.text, att.filename, true);
+			}
 
-		// Collect and deduplicate files from messages (excludes ClaudeAttachments which are inline)
-		const allFiles = messages.flatMap(m =>
-			m.files.filter(f => !(f instanceof ClaudeAttachment))
-		);
-		const dedupedFiles = deduplicateByFilename(allFiles);
+			// Collect and deduplicate files from messages (excludes ClaudeAttachments which are inline)
+			const allFiles = messages.flatMap(m =>
+				m.files.filter(f => !(f instanceof ClaudeAttachment))
+			);
+			const dedupedFiles = deduplicateByFilename(allFiles);
 
-		// Re-upload files using addFile() which handles all file types
-		const failedFiles = [];
-		for (let i = 0; i < dedupedFiles.length; i++) {
-			const f = dedupedFiles[i];
-			let uploaded = false;
-			while (!uploaded) {
-				try {
-					await forkMessage.addFile(f);
-					uploaded = true;
-					if (i < dedupedFiles.length - 1) {
-						await new Promise(r => setTimeout(r, 200));
-					}
-				} catch (error) {
-					log(`Failed to transfer file ${f.file_name}:`, error);
-					const choice = await showClaudeThreeOption(
-						localize('fork.upload_failed_title'),
-						localize('fork.upload_failed', { name: f.file_name, error: error.message }),
-						{
-							left: { text: localize('fork.give_up') },
-							middle: { text: localize('common.skip_file') },
-							right: { text: localize('fork.retry'), variant: 'primary' }
+			// Re-upload files using addFile() which handles all file types
+			for (let i = 0; i < dedupedFiles.length; i++) {
+				const f = dedupedFiles[i];
+				let uploaded = false;
+				while (!uploaded) {
+					try {
+						await forkMessage.addFile(f);
+						uploaded = true;
+						if (i < dedupedFiles.length - 1) {
+							await new Promise(r => setTimeout(r, 200));
 						}
-					);
-					if (choice === 'left') {
-						throw new Error('USER_CANCELLED');
-					} else if (choice === 'middle') {
-						failedFiles.push(f.file_name);
-						break;
+					} catch (error) {
+						log(`Failed to transfer file ${f.file_name}:`, error);
+						const choice = await showClaudeThreeOption(
+							localize('fork.upload_failed_title'),
+							localize('fork.upload_failed', { name: f.file_name, error: error.message }),
+							{
+								left: { text: localize('fork.give_up') },
+								middle: { text: localize('common.skip_file') },
+								right: { text: localize('fork.retry'), variant: 'primary' }
+							}
+						);
+						if (choice === 'left') {
+							throw new Error('USER_CANCELLED');
+						} else if (choice === 'middle') {
+							failedFiles.push(f.file_name);
+							break;
+						}
+						// 'right' = retry → while loop continues
 					}
-					// 'right' = retry → while loop continues
 				}
 			}
-		}
 
-		// Figure out why we get redirected before the message is visible
-		// Despite waiting for assistant completion. For now, idk. Maybe add a delay? TODO: Test more.
-		await conversation.sendMessageAndWaitForResponse(forkMessage);
+			// Figure out why we get redirected before the message is visible
+			// Despite waiting for assistant completion. For now, idk. Maybe add a delay? TODO: Test more.
+			await conversation.sendMessageAndWaitForResponse(forkMessage);
+		} catch (error) {
+			if (!conversation.created) {
+				await clearPhantomMessages(conversation.conversationId).catch(e => log.warn('Could not remove the unused phantoms:', e));
+			}
+			throw error;
+		}
 
 		await new Promise(r => setTimeout(r, 5000));
 

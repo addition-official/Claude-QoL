@@ -2234,7 +2234,9 @@
 					}
 				} else {
 					// Bulk export (all conversations or project-scoped)
-					const afterDate = dateInput?.value ? new Date(dateInput.value) : null;
+					// Local midnight of the picked day: new Date('YYYY-MM-DD') is midnight UTC.
+					const [year, month, day] = (dateInput?.value || '').split('-').map(Number);
+					const afterDate = year ? new Date(year, month - 1, day) : null;
 					await handleBulkExport(formatSelect.value, exportOptions, modal, projectId, toggleInput.checked, afterDate);
 				}
 			};

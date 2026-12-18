@@ -53,6 +53,8 @@
 			return update;
 		}).catch((e) => {
 			log.warn(`no full load for ${conversationId}, the page keeps paging:`, e);
+			// Not cached: the next caller (a jump, a reconnect) tries again instead of reusing the failure.
+			if (trees.get(conversationId)?.promise === promise) trees.delete(conversationId);
 			return null;
 		});
 		trees.set(conversationId, { at: Date.now(), language, promise });

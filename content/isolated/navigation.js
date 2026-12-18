@@ -56,7 +56,8 @@
 
 				// Check for duplicate names
 				const bookmarks = await getBookmarks(conversationId);
-				if (bookmarks[value]) {
+				// Own keys only: "constructor" or "toString" would otherwise always look taken.
+				if (Object.hasOwn(bookmarks, value) || value === '__proto__') {
 					return localize('nav.bookmark_name_exists');
 				}
 

@@ -385,11 +385,18 @@
             const response = await originalFetch(...args);
             if (!response.ok) return response;
 
-            const data = await response.json();
-
-            patchBootstrapConfig(data);
-            patchModelSelectorConfig(data);
-            patchModelSelectorState(data);
+            // Fail open: claude.ai boots from this response, so any surprise in it (not JSON, a null
+            // entry) hands the page the original, untouched.
+            let data;
+            try {
+                data = await response.clone().json();
+                patchBootstrapConfig(data);
+                patchModelSelectorConfig(data);
+                patchModelSelectorState(data);
+            } catch (error) {
+                console.error('[QoL] extra-models: could not patch app_start, passed through as is:', error);
+                return response;
+            }
 
             const newHeaders = new Headers(response.headers);
             newHeaders.delete('content-length'); // let the runtime recompute it

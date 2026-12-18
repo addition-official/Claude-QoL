@@ -187,10 +187,15 @@
 		if (event.source !== window || event.origin !== window.location.origin) return;
 		const d = event.data;
 
+		// A request that fails before its own try (settings, provider lookup) still has to end the read,
+		// or the native player waits on it forever.
 		if (d?.type === 'TTS_SYNTH_REQUEST') {
-			handleSynthRequest(d);
+			handleSynthRequest(d).catch((error) => {
+				log.error('Synthesis request failed:', error);
+				if (!activeSynth.get(d.requestId)?.cancelled) postSynthDone(d.requestId);
+			});
 		} else if (d?.type === 'TTS_PLAN_REQUEST') {
-			handlePlanRequest(d);
+			handlePlanRequest(d).catch((error) => log.error('Plan request failed:', error));
 		} else if (d?.type === 'TTS_SYNTH_ABORT') {
 			abortSynth(d.requestId);
 		} else if (d?.type === 'TTS_HIJACK_CONFIG_REQUEST') {
@@ -266,7 +271,12 @@
 		// Clean up multiple newlines
 		text = text.replace(/\n{3,}/g, '\n\n').trim();
 		// Clean up symbols
-		text = text.replace("*", "").replace("_", "").replace("#", "").trim();
+		// Markdown emphasis and heading markers, everywhere (a string pattern only replaced the first of
+		// each), leaving identifiers such as snake_case and C# alone.
+		text = text.replace(/\*{1,3}/g, '')
+			.replace(/(^|\s)_{1,3}(?=\S)|(?<=\S)_{1,3}(?=\s|$|[.,;:!?])/gm, '$1')
+			.replace(/^#{1,6}\s+/gm, '')
+			.trim();
 
 		if (quotesOnly) {
 			const quotes = text.match(/"([^"]*)"/g);
